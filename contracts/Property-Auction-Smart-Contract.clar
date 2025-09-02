@@ -50,6 +50,30 @@
     { balance: uint }
 )
 
+(define-map auction-stats
+    { property-id: uint }
+    {
+        total-bids: uint,
+        unique-bidders: uint,
+        average-increment: uint,
+        duration-blocks: uint,
+        final-outcome: (string-ascii 20),
+    }
+)
+
+(define-map auction-history
+    {
+        property-id: uint,
+        bid-sequence: uint,
+    }
+    {
+        bidder: principal,
+        amount: uint,
+        block-height: uint,
+        increment-amount: uint,
+    }
+)
+
 (define-data-var next-property-id uint u1)
 (define-data-var total-properties uint u0)
 (define-data-var total-active-auctions uint u0)
@@ -97,6 +121,40 @@
 
 (define-read-only (get-current-block-height)
     stacks-block-height
+)
+
+(define-read-only (get-auction-stats (property-id uint))
+    (map-get? auction-stats { property-id: property-id })
+)
+
+(define-read-only (get-auction-history-entry
+        (property-id uint)
+        (bid-sequence uint)
+    )
+    (map-get? auction-history {
+        property-id: property-id,
+        bid-sequence: bid-sequence,
+    })
+)
+
+(define-read-only (get-auction-performance (property-id uint))
+    (let ((stats (get-auction-stats property-id)))
+        (match stats
+            auction-data (some {
+                total-bids: (get total-bids auction-data),
+                unique-bidders: (get unique-bidders auction-data),
+                average-increment: (get average-increment auction-data),
+                participation-rate: (if (> (get duration-blocks auction-data) u0)
+                    (/ (get total-bids auction-data)
+                        (get duration-blocks auction-data)
+                    )
+                    u0
+                ),
+                outcome: (get final-outcome auction-data),
+            })
+            none
+        )
+    )
 )
 
 (define-public (register-property
@@ -151,6 +209,14 @@
             reserve-price: reserve-price,
         })
 
+        (map-set auction-stats { property-id: property-id } {
+            total-bids: u0,
+            unique-bidders: u0,
+            average-increment: u0,
+            duration-blocks: duration-blocks,
+            final-outcome: "ongoing",
+        })
+
         (var-set total-active-auctions (+ (var-get total-active-auctions) u1))
 
         (ok end-block)
@@ -165,6 +231,25 @@
             (auction (unwrap! (get-auction property-id) err-property-not-found))
             (current-balance (get-user-balance tx-sender))
             (previous-bid (get-bid property-id tx-sender))
+            (current-stats (default-to {
+                total-bids: u0,
+                unique-bidders: u0,
+                average-increment: u0,
+                duration-blocks: u0,
+                final-outcome: "ongoing",
+            }
+                (get-auction-stats property-id)
+            ))
+            (increment-amount (if (> (get highest-bid auction) u0)
+                (- bid-amount (get highest-bid auction))
+                (- bid-amount (get reserve-price auction))
+            ))
+            (is-new-bidder (is-none previous-bid))
+            (new-total-bids (+ (get total-bids current-stats) u1))
+            (new-unique-bidders (if is-new-bidder
+                (+ (get unique-bidders current-stats) u1)
+                (get unique-bidders current-stats)
+            ))
         )
         (asserts! (get is-active auction) err-auction-not-active)
         (asserts! (< stacks-block-height (get end-block auction))
@@ -207,6 +292,35 @@
             block-height: stacks-block-height,
         })
 
+        (map-set auction-history {
+            property-id: property-id,
+            bid-sequence: new-total-bids,
+        } {
+            bidder: tx-sender,
+            amount: bid-amount,
+            block-height: stacks-block-height,
+            increment-amount: increment-amount,
+        })
+
+        (map-set auction-stats { property-id: property-id }
+            (merge current-stats {
+                total-bids: new-total-bids,
+                unique-bidders: new-unique-bidders,
+                average-increment: (if (> new-total-bids u0)
+                    (/
+                        (+
+                            (* (get average-increment current-stats)
+                                (- new-total-bids u1)
+                            )
+                            increment-amount
+                        )
+                        new-total-bids
+                    )
+                    u0
+                ),
+            })
+        )
+
         (ok bid-amount)
     )
 )
@@ -241,15 +355,45 @@
                 ) }
                 )
 
+                (let ((current-stats (default-to {
+                        total-bids: u0,
+                        unique-bidders: u0,
+                        average-increment: u0,
+                        duration-blocks: u0,
+                        final-outcome: "ongoing",
+                    }
+                        (get-auction-stats property-id)
+                    )))
+                    (map-set auction-stats { property-id: property-id }
+                        (merge current-stats { final-outcome: "sold" })
+                    )
+                )
+
                 (ok {
                     winner: (some winner),
                     final-price: (get highest-bid auction),
                 })
             )
-            (ok {
-                winner: none,
-                final-price: u0,
-            })
+            (begin
+                (let ((current-stats (default-to {
+                        total-bids: u0,
+                        unique-bidders: u0,
+                        average-increment: u0,
+                        duration-blocks: u0,
+                        final-outcome: "ongoing",
+                    }
+                        (get-auction-stats property-id)
+                    )))
+                    (map-set auction-stats { property-id: property-id }
+                        (merge current-stats { final-outcome: "unsold" })
+                    )
+                )
+
+                (ok {
+                    winner: none,
+                    final-price: u0,
+                })
+            )
         )
     )
 )
@@ -305,6 +449,20 @@
 
         (map-set auctions { property-id: property-id }
             (merge auction { is-active: false })
+        )
+
+        (let ((current-stats (default-to {
+                total-bids: u0,
+                unique-bidders: u0,
+                average-increment: u0,
+                duration-blocks: u0,
+                final-outcome: "ongoing",
+            }
+                (get-auction-stats property-id)
+            )))
+            (map-set auction-stats { property-id: property-id }
+                (merge current-stats { final-outcome: "cancelled" })
+            )
         )
 
         (var-set total-active-auctions (- (var-get total-active-auctions) u1))
