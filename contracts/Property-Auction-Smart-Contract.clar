@@ -10,6 +10,11 @@
 (define-constant err-auction-still-active (err u108))
 (define-constant err-no-bids (err u109))
 (define-constant err-insufficient-funds (err u110))
+(define-constant err-invalid-valuator (err u111))
+(define-constant err-valuation-exists (err u112))
+(define-constant err-invalid-confidence (err u113))
+(define-constant err-valuator-not-registered (err u114))
+(define-constant err-invalid-comparable (err u115))
 
 (define-map properties
     { property-id: uint }
@@ -74,9 +79,52 @@
     }
 )
 
+;; Property Valuation System - Independent feature
+(define-map property-valuations
+    { property-id: uint }
+    {
+        market-value: uint,
+        assessed-value: uint,
+        valuation-date: uint,
+        valuator: principal,
+        confidence-score: uint,
+        comparable-sales-count: uint,
+        market-trend: (string-ascii 20),
+        valuation-notes: (string-ascii 200),
+    }
+)
+
+(define-map valuator-credentials
+    { valuator: principal }
+    {
+        license-number: (string-ascii 50),
+        certification-level: uint,
+        total-valuations: uint,
+        accuracy-rating: uint,
+        specialization: (string-ascii 100),
+        active-status: bool,
+    }
+)
+
+(define-map property-comparables
+    {
+        property-id: uint,
+        comparable-id: uint,
+    }
+    {
+        comparable-address: (string-ascii 100),
+        sale-price: uint,
+        sale-date: uint,
+        property-size: uint,
+        similarity-score: uint,
+    }
+)
+
 (define-data-var next-property-id uint u1)
 (define-data-var total-properties uint u0)
 (define-data-var total-active-auctions uint u0)
+(define-data-var total-valuations uint u0)
+(define-data-var total-registered-valuators uint u0)
 
 (define-read-only (get-property (property-id uint))
     (map-get? properties { property-id: property-id })
@@ -154,6 +202,57 @@
             })
             none
         )
+    )
+)
+
+;; Property Valuation System Read-Only Functions
+(define-read-only (get-property-valuation (property-id uint))
+    (map-get? property-valuations { property-id: property-id })
+)
+
+(define-read-only (get-valuator-credentials (valuator principal))
+    (map-get? valuator-credentials { valuator: valuator })
+)
+
+(define-read-only (get-property-comparable
+        (property-id uint)
+        (comparable-id uint)
+    )
+    (map-get? property-comparables {
+        property-id: property-id,
+        comparable-id: comparable-id,
+    })
+)
+
+(define-read-only (get-total-valuations)
+    (var-get total-valuations)
+)
+
+(define-read-only (get-total-registered-valuators)
+    (var-get total-registered-valuators)
+)
+
+(define-read-only (is-valuator-registered (valuator principal))
+    (match (get-valuator-credentials valuator)
+        credentials (get active-status credentials)
+        false
+    )
+)
+
+(define-read-only (get-market-analysis (property-id uint))
+    (match (get-property-valuation property-id)
+        valuation (some {
+            market-value: (get market-value valuation),
+            assessed-value: (get assessed-value valuation),
+            value-confidence: (get confidence-score valuation),
+            market-trend: (get market-trend valuation),
+            comparable-count: (get comparable-sales-count valuation),
+            valuation-age: (if (> stacks-block-height (get valuation-date valuation))
+                (- stacks-block-height (get valuation-date valuation))
+                u0
+            ),
+        })
+        none
     )
 )
 
@@ -468,5 +567,131 @@
         (var-set total-active-auctions (- (var-get total-active-auctions) u1))
 
         (ok property-id)
+    )
+)
+
+;; Property Valuation System Public Functions
+(define-public (register-valuator
+        (license-number (string-ascii 50))
+        (certification-level uint)
+        (specialization (string-ascii 100))
+    )
+    (begin
+        (asserts! (> certification-level u0) err-invalid-valuator)
+        (asserts! (<= certification-level u5) err-invalid-valuator)
+        (asserts! (is-none (get-valuator-credentials tx-sender))
+            err-valuation-exists
+        )
+
+        (map-set valuator-credentials { valuator: tx-sender } {
+            license-number: license-number,
+            certification-level: certification-level,
+            total-valuations: u0,
+            accuracy-rating: u100,
+            specialization: specialization,
+            active-status: true,
+        })
+
+        (var-set total-registered-valuators
+            (+ (var-get total-registered-valuators) u1)
+        )
+
+        (ok tx-sender)
+    )
+)
+
+(define-public (create-property-valuation
+        (property-id uint)
+        (market-value uint)
+        (assessed-value uint)
+        (confidence-score uint)
+        (comparable-sales-count uint)
+        (market-trend (string-ascii 20))
+        (valuation-notes (string-ascii 200))
+    )
+    (let ((property (unwrap! (get-property property-id) err-property-not-found)))
+        (asserts! (is-valuator-registered tx-sender) err-valuator-not-registered)
+        (asserts! (> market-value u0) err-bid-too-low)
+        (asserts! (> assessed-value u0) err-bid-too-low)
+        (asserts! (and (>= confidence-score u1) (<= confidence-score u100))
+            err-invalid-confidence
+        )
+        (asserts! (is-none (get-property-valuation property-id))
+            err-valuation-exists
+        )
+
+        (map-set property-valuations { property-id: property-id } {
+            market-value: market-value,
+            assessed-value: assessed-value,
+            valuation-date: stacks-block-height,
+            valuator: tx-sender,
+            confidence-score: confidence-score,
+            comparable-sales-count: comparable-sales-count,
+            market-trend: market-trend,
+            valuation-notes: valuation-notes,
+        })
+
+        ;; Update valuator stats
+        (let ((current-creds (unwrap! (get-valuator-credentials tx-sender)
+                err-valuator-not-registered
+            )))
+            (map-set valuator-credentials { valuator: tx-sender }
+                (merge current-creds {
+                    total-valuations: (+ (get total-valuations current-creds) u1),
+                })
+            )
+        )
+
+        (var-set total-valuations (+ (var-get total-valuations) u1))
+
+        (ok property-id)
+    )
+)
+
+(define-public (add-property-comparable
+        (property-id uint)
+        (comparable-id uint)
+        (comparable-address (string-ascii 100))
+        (sale-price uint)
+        (sale-date uint)
+        (property-size uint)
+        (similarity-score uint)
+    )
+    (begin
+        (asserts! (is-valuator-registered tx-sender) err-valuator-not-registered)
+        (asserts! (is-some (get-property property-id)) err-property-not-found)
+        (asserts! (> sale-price u0) err-bid-too-low)
+        (asserts! (> property-size u0) err-invalid-comparable)
+        (asserts! (and (>= similarity-score u1) (<= similarity-score u100))
+            err-invalid-confidence
+        )
+        (asserts! (is-none (get-property-comparable property-id comparable-id))
+            err-valuation-exists
+        )
+
+        (map-set property-comparables {
+            property-id: property-id,
+            comparable-id: comparable-id,
+        } {
+            comparable-address: comparable-address,
+            sale-price: sale-price,
+            sale-date: sale-date,
+            property-size: property-size,
+            similarity-score: similarity-score,
+        })
+
+        (ok comparable-id)
+    )
+)
+
+(define-public (update-valuator-status (active bool))
+    (let ((current-creds (unwrap! (get-valuator-credentials tx-sender)
+            err-valuator-not-registered
+        )))
+        (map-set valuator-credentials { valuator: tx-sender }
+            (merge current-creds { active-status: active })
+        )
+
+        (ok active)
     )
 )
