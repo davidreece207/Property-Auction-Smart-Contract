@@ -15,6 +15,7 @@
 (define-constant err-invalid-confidence (err u113))
 (define-constant err-valuator-not-registered (err u114))
 (define-constant err-invalid-comparable (err u115))
+(define-constant err-buy-now-not-set (err u116))
 
 (define-map properties
     { property-id: uint }
@@ -36,6 +37,7 @@
         end-block: uint,
         is-active: bool,
         reserve-price: uint,
+        buy-now-price: (optional uint),
     }
 )
 
@@ -306,6 +308,7 @@
             end-block: end-block,
             is-active: true,
             reserve-price: reserve-price,
+            buy-now-price: none,
         })
 
         (map-set auction-stats { property-id: property-id } {
@@ -636,9 +639,7 @@
                 err-valuator-not-registered
             )))
             (map-set valuator-credentials { valuator: tx-sender }
-                (merge current-creds {
-                    total-valuations: (+ (get total-valuations current-creds) u1),
-                })
+                (merge current-creds { total-valuations: (+ (get total-valuations current-creds) u1) })
             )
         )
 
@@ -685,13 +686,80 @@
 )
 
 (define-public (update-valuator-status (active bool))
-    (let ((current-creds (unwrap! (get-valuator-credentials tx-sender)
-            err-valuator-not-registered
-        )))
+    (let ((current-creds (unwrap! (get-valuator-credentials tx-sender) err-valuator-not-registered)))
         (map-set valuator-credentials { valuator: tx-sender }
             (merge current-creds { active-status: active })
         )
 
         (ok active)
+    )
+)
+
+(define-public (set-buy-now-price
+        (property-id uint)
+        (price uint)
+    )
+    (let ((auction (unwrap! (get-auction property-id) err-property-not-found)))
+        (asserts! (is-eq tx-sender (get seller auction)) err-owner-only)
+        (asserts! (get is-active auction) err-auction-not-active)
+        (asserts! (> price (get reserve-price auction)) err-bid-too-low)
+
+        (map-set auctions { property-id: property-id }
+            (merge auction { buy-now-price: (some price) })
+        )
+
+        (ok price)
+    )
+)
+
+(define-public (buy-now (property-id uint))
+    (let (
+            (auction (unwrap! (get-auction property-id) err-property-not-found))
+            (property (unwrap! (get-property property-id) err-property-not-found))
+            (buy-price (unwrap! (get buy-now-price auction) err-buy-now-not-set))
+            (current-balance (get-user-balance tx-sender))
+            (current-stats (default-to {
+                total-bids: u0,
+                unique-bidders: u0,
+                average-increment: u0,
+                duration-blocks: u0,
+                final-outcome: "ongoing",
+            }
+                (get-auction-stats property-id)
+            ))
+        )
+        (asserts! (get is-active auction) err-auction-not-active)
+        (asserts! (< stacks-block-height (get end-block auction))
+            err-auction-ended
+        )
+        (asserts! (>= current-balance buy-price) err-insufficient-funds)
+
+        (match (get highest-bidder auction)
+            previous-highest (map-set user-balances { user: previous-highest } { balance: (+ (get-user-balance previous-highest) (get highest-bid auction)) })
+            true
+        )
+
+        (map-set user-balances { user: tx-sender } { balance: (- current-balance buy-price) })
+
+        (map-set user-balances { user: (get seller auction) } { balance: (+ (get-user-balance (get seller auction)) buy-price) })
+
+        (map-set properties { property-id: property-id }
+            (merge property {
+                owner: tx-sender,
+                is-active: false,
+            })
+        )
+
+        (map-set auctions { property-id: property-id }
+            (merge auction { is-active: false })
+        )
+
+        (map-set auction-stats { property-id: property-id }
+            (merge current-stats { final-outcome: "sold" })
+        )
+
+        (var-set total-active-auctions (- (var-get total-active-auctions) u1))
+
+        (ok buy-price)
     )
 )
